@@ -1,0 +1,255 @@
+# ==========================================================
+# RoBERTa-ID 4 Class KFold + LoRA 4bit  (GPU 10 GB friendly)
+# Model  : ayameRushia/roberta-base-indonesian-1.5G-sentiment-analysis
+# Output : outputs/<model>_<timestamp>/{fold_1..N, summary_all_folds.xlsx, metrics_across_folds.png}
+# ==========================================================
+
+import os, random, json
+from datetime import datetime
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+import torch
+from torch.utils.data import Dataset
+from sklearn.model_selection import StratifiedKFold
+from sklearn.metrics import (
+    classification_report, confusion_matrix,
+    f1_score, balanced_accuracy_score,
+    matthews_corrcoef, cohen_kappa_score
+)
+
+from transformers import (
+    AutoTokenizer, AutoModelForSequenceClassification,
+    Trainer, TrainingArguments, EarlyStoppingCallback,
+    BitsAndBytesConfig
+)
+from peft import LoraConfig, get_peft_model
+
+# ------------------------------
+# 1) Konfigurasi
+# ------------------------------
+timestamp   = datetime.now().strftime("%Y%m%d_%H%M%S")
+BASE_MODEL  = "ayameRushia/bert-base-indonesian-1.5G-sentiment-analysis-smsa"
+DATASET_PATH= "dataset/dataset_4class_natural.xlsx"
+MODEL_NAME  = "roberta_id_4class_kfold_lora"
+RUN_DIR     = f"outputs/{MODEL_NAME}_{timestamp}"
+os.makedirs(RUN_DIR, exist_ok=True)
+
+EPOCHS      = 5
+BATCH_SIZE  = 8          # aman di 10 GB, boleh naik ke 12 jika masih lega
+LEARNING_RATE = 3e-5
+MAX_LEN     = 512
+SEED        = 42
+N_SPLITS    = 5
+
+LABELS   = ["faithful", "FACT-H", "FAITH-H", "LOG-H"]
+LABEL2ID = {lab: i for i, lab in enumerate(LABELS)}
+ID2LABEL = {i: lab for lab, i in LABEL2ID.items()}
+
+random.seed(SEED); np.random.seed(SEED)
+torch.manual_seed(SEED); torch.cuda.manual_seed_all(SEED)
+device = "cuda" if torch.cuda.is_available() else "cpu"
+if torch.cuda.is_available():
+    print(f"🟢 CUDA: {torch.cuda.get_device_name(0)} | VRAM ~ {torch.cuda.get_device_properties(0).total_memory/1e9:.1f} GB")
+else:
+    print("⚠️ CUDA tidak tersedia, gunakan CPU")
+
+# ------------------------------
+# 2) Data
+# ------------------------------
+print(f"📘 Membaca dataset: {DATASET_PATH}")
+df = pd.read_excel(DATASET_PATH)
+df = df.dropna(subset=["context","question","model_answer","label"])
+df = df[df["label"].isin(LABELS)].reset_index(drop=True)
+print(f"Total data: {len(df)} | Label: {sorted(df['label'].unique().tolist())}")
+
+# ------------------------------
+# 3) Dataset class
+# ------------------------------
+class HaluDataset(Dataset):
+    def __init__(self, df, tokenizer, max_len):
+        self.df = df.reset_index(drop=True)
+        self.tok = tokenizer
+        self.max_len = max_len
+    def __len__(self): return len(self.df)
+    def __getitem__(self, idx):
+        r = self.df.iloc[idx]
+        text = f"[CONTEXT] {r['context']} [QUESTION] {r['question']} [ANSWER] {r['model_answer']}"
+        enc = self.tok(
+            text,
+            truncation=True,
+            padding="max_length",
+            max_length=self.max_len,
+            return_tensors="pt"
+        )
+        # RoBERTa tidak butuh token_type_ids
+        enc.pop("token_type_ids", None)
+        return {
+            "input_ids": enc["input_ids"].squeeze(),
+            "attention_mask": enc["attention_mask"].squeeze(),
+            "labels": torch.tensor(LABEL2ID[r["label"]], dtype=torch.long)
+        }
+
+# ------------------------------
+# 4) Tokenizer
+# ------------------------------
+tok = AutoTokenizer.from_pretrained(BASE_MODEL)
+
+# ------------------------------
+# 5) KFold loop
+# ------------------------------
+skf = StratifiedKFold(n_splits=N_SPLITS, shuffle=True, random_state=SEED)
+fold_metrics = []
+
+for fold, (train_idx, val_idx) in enumerate(skf.split(df, df["label"]), start=1):
+    print(f"\n========== Fold {fold}/{N_SPLITS} ==========")
+    fold_dir = os.path.join(RUN_DIR, f"fold_{fold}")
+    os.makedirs(fold_dir, exist_ok=True)
+
+    df_train, df_val = df.iloc[train_idx], df.iloc[val_idx]
+    train_ds = HaluDataset(df_train, tok, MAX_LEN)
+    val_ds   = HaluDataset(df_val,   tok, MAX_LEN)
+
+    # ------------------------------------------------------
+    # 5a. Model dengan LoRA + 4-bit Quantization (AMAN)
+    # ------------------------------------------------------
+    bnb_config = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_use_double_quant=True,
+        bnb_4bit_compute_dtype=torch.float16
+    )
+
+    # ⚠️ PENTING:
+    # - TIDAK ada device_map="auto"
+    # - TIDAK ada .to("cuda")
+    # - Gunakan ignore_mismatched_sizes=True agar bisa override classifier layer
+    model = AutoModelForSequenceClassification.from_pretrained(
+        BASE_MODEL,
+        num_labels=len(LABELS),
+        id2label=ID2LABEL,
+        label2id=LABEL2ID,
+        quantization_config=bnb_config,
+        torch_dtype=torch.float16,
+        ignore_mismatched_sizes=True
+    )
+
+    # ------------------------------------------------------
+    # 5b. LoRA injection — hanya setelah model dimuat penuh
+    # ------------------------------------------------------
+# HAPUS seluruh BitsAndBytesConfig + quantization_config
+# bnb_config = BitsAndBytesConfig(...)
+
+    model = AutoModelForSequenceClassification.from_pretrained(
+        BASE_MODEL,
+        num_labels=len(LABELS),
+        id2label=ID2LABEL,
+        label2id=LABEL2ID,
+        ignore_mismatched_sizes=True
+    )
+
+    # LoRA tetap jalan di full-precision (atau fp16 lewat Trainer)
+    lora_cfg = LoraConfig(
+        r=8,
+        lora_alpha=16,
+        target_modules=["query","key","value"],
+        lora_dropout=0.1,
+        bias="none",
+        task_type="SEQ_CLS"
+    )
+    model = get_peft_model(model, lora_cfg)
+
+# TIDAK perlu .to("cuda") di sini; Trainer akan mengurus device
+
+
+    model.print_trainable_parameters()
+
+    # ⚠️ TIDAK panggil model.to("cuda") di sini.
+    # BitsAndBytes sudah otomatis menempatkan model di GPU aktif.
+
+    model.print_trainable_parameters()
+
+    # 5c) Training
+    args = TrainingArguments(
+        output_dir=fold_dir,
+        num_train_epochs=EPOCHS,
+        per_device_train_batch_size=BATCH_SIZE,
+        per_device_eval_batch_size=BATCH_SIZE,
+        learning_rate=LEARNING_RATE,
+        evaluation_strategy="epoch",
+        save_strategy="epoch",
+        load_best_model_at_end=True,
+        metric_for_best_model="eval_loss",
+        greater_is_better=False,
+        save_total_limit=2,
+        warmup_ratio=0.1,
+        fp16=True,   # 4-bit + LoRA tidak butuh fp16 scaler
+        bf16=False,
+        logging_steps=20,
+        report_to="none",
+        seed=SEED
+    )
+
+    trainer = Trainer(
+        model=model,
+        args=args,
+        train_dataset=train_ds,
+        eval_dataset=val_ds,
+        tokenizer=tok,
+        callbacks=[EarlyStoppingCallback(early_stopping_patience=2)]
+    )
+
+    trainer.train()
+
+    # 5d) Evaluasi per fold
+    preds = trainer.predict(val_ds)
+    y_pred = np.argmax(preds.predictions, axis=1)
+    y_true = preds.label_ids
+
+    report = classification_report(
+        y_true, y_pred, target_names=LABELS, output_dict=True, zero_division=0
+    )
+    cm = confusion_matrix(y_true, y_pred, labels=range(len(LABELS)), normalize="true")
+
+    metrics = {
+        "Fold": fold,
+        "Accuracy": report["accuracy"],
+        "F1_macro": f1_score(y_true, y_pred, average="macro"),
+        "BalancedAcc": balanced_accuracy_score(y_true, y_pred),
+        "MCC": matthews_corrcoef(y_true, y_pred),
+        "CohenKappa": cohen_kappa_score(y_true, y_pred)
+    }
+    fold_metrics.append(metrics)
+
+    # Simpan artefak fold
+    pd.DataFrame(report).T.to_excel(os.path.join(fold_dir, f"report_fold{fold}.xlsx"))
+    plt.figure(figsize=(6,5))
+    sns.heatmap(cm, annot=True, cmap="Blues", fmt=".2f", xticklabels=LABELS, yticklabels=LABELS)
+    plt.title(f"Confusion Matrix Fold {fold}")
+    plt.xlabel("Predicted"); plt.ylabel("True")
+    plt.tight_layout()
+    plt.savefig(os.path.join(fold_dir, f"confusion_matrix_fold{fold}.png"), dpi=300)
+    plt.close()
+
+# ------------------------------
+# 6) Ringkasan dan visualisasi
+# ------------------------------
+df_summary = pd.DataFrame(fold_metrics)
+df_summary.loc["Average"] = df_summary.mean(numeric_only=True)
+summary_path = os.path.join(RUN_DIR, "summary_all_folds.xlsx")
+df_summary.to_excel(summary_path, index=False)
+print("\n📗 Ringkasan disimpan di:", summary_path)
+
+plt.figure(figsize=(8,5))
+plt.plot(df_summary["Fold"], df_summary["Accuracy"], "o--", label="Accuracy")
+plt.plot(df_summary["Fold"], df_summary["F1_macro"], "s--", label="F1 macro")
+plt.plot(df_summary["Fold"], df_summary["BalancedAcc"], "d--", label="Balanced Acc")
+plt.ylim(0,1); plt.xlabel("Fold"); plt.ylabel("Score")
+plt.title("KFold Metrics — RoBERTa ID 4 Class (LoRA 4bit)")
+plt.legend(); plt.tight_layout()
+plt.savefig(os.path.join(RUN_DIR, "metrics_across_folds.png"), dpi=300)
+plt.close()
+
+print(f"\n✅ Semua artefak tersimpan di:\n{RUN_DIR}")

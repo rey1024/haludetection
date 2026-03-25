@@ -1,0 +1,9 @@
+vhalu/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+outputs/
+
+.env
+.DS_Store

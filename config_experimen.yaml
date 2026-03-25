@@ -1,0 +1,144 @@
+# ==========================================================
+# CONFIG_EKSPERIMEN.YAML
+# Eksperimen Multi-Model Deteksi Halusinasi Multi-Kelas
+# Versi: 1.0 — Kompatibel dengan finetune_universal.py (Final)
+# ==========================================================
+
+# ==========================================================
+# 1️⃣ DATASET KONFIGURASI
+# ==========================================================
+dataset:
+  path: "merged_halu_dataset_20251026_135129.xlsx"
+  text_columns: ["context", "question", "model_answer"]
+  label_column: "label"
+  labels: ["faithful", "FAC-H", "REL-H", "ATT-H", "CTX-H", "INS-H", "LOG-H"]
+  val_size: 0.15
+  test_size: 0.15
+  seed: 42
+
+# ==========================================================
+# 2️⃣ PARAMETER TRAINING GLOBAL
+# ==========================================================
+training:
+  epochs: 4
+  learning_rate: 5e-5
+  warmup_ratio: 0.1
+  max_len: 768
+  early_stopping_patience: 2
+  gradient_accumulation: 8
+  max_grad_norm: 1.0
+  seed: 42
+
+# ==========================================================
+# 3️⃣ PENGATURAN OUTPUT
+# ==========================================================
+output:
+  base_dir: "outputs"
+  save_total_limit: 3
+  metrics: ["accuracy", "macro_f1", "weighted_f1", "balanced_accuracy", "mcc"]
+  save_formats: ["xlsx", "png", "json"]
+  log_gpu_info: true
+
+# ==========================================================
+# 4️⃣ MODEL ENCODER (BERT-BASED)
+# ==========================================================
+encoders:
+
+  - name: "IndoBERT-Large-P2"
+    base_model: "indobenchmark/indobert-large-p2"
+    type: "encoder"
+    batch_size: 8
+    grad_accum: 1
+    max_len: 512
+    note: "Baseline encoder nasional untuk klasifikasi halusinasi"
+
+  - name: "mDeBERTa-v3-Base"
+    base_model: "microsoft/mdeberta-v3-base"
+    type: "encoder"
+    batch_size: 8
+    grad_accum: 1
+    max_len: 512
+    note: "Modern multilingual encoder untuk baseline lintas bahasa"
+
+# ==========================================================
+# 5️⃣ MODEL DECODER (LLM LoRA/QLoRA)
+# ==========================================================
+decoders:
+
+  - name: "Gemma-2-2B-Instruct"
+    base_model: "google/gemma-2-2b-it"
+    type: "decoder"
+    use_4bit: true
+    batch_size: 2
+    grad_accum: 8
+    max_len: 768
+    lora:
+      r: 8
+      alpha: 16
+      dropout: 0.1
+    note: "LLM efisien dengan factual accuracy tinggi"
+
+  - name: "Llama-3.2-3B-Instruct"
+    base_model: "meta-llama/Llama-3.2-3B-Instruct"
+    type: "decoder"
+    use_4bit: true
+    batch_size: 2
+    grad_accum: 8
+    max_len: 768
+    lora:
+      r: 8
+      alpha: 16
+      dropout: 0.1
+    note: "LLM besar untuk reasoning halusinasi"
+
+  - name: "Phi-3-Mini-Instruct"
+    base_model: "microsoft/phi-3-mini-4k-instruct"
+    type: "decoder"
+    use_4bit: true
+    batch_size: 2
+    grad_accum: 8
+    max_len: 768
+    lora:
+      r: 8
+      alpha: 16
+      dropout: 0.1
+    note: "LLM ringan dengan factuality kuat"
+
+# ==========================================================
+# 6️⃣ EVALUASI & ANALISIS
+# ==========================================================
+evaluation:
+  metrics: ["accuracy", "macro_f1", "weighted_f1", "balanced_accuracy", "mcc"]
+  confusion_matrix: true
+  per_label_f1: true
+  learning_curve: true
+  cross_validation:
+    enabled: true
+    folds: 3
+  human_validation:
+    enabled: false
+    sample_size: 100
+
+# ==========================================================
+# 7️⃣ KRITERIA DEPLOYMENT
+# ==========================================================
+deployment_criteria:
+  min_accuracy: 0.85
+  min_macro_f1: 0.85
+  min_mcc: 0.85
+  max_inference_time_ms: 200
+  max_loss_gap: 0.05
+  notes: |
+    Model dianggap siap implementasi jika memenuhi ≥4 dari 5 kriteria.
+    Encoder lebih cocok untuk inference real-time.
+    Decoder (LLM) disarankan untuk reasoning/explanation mendalam.
+
+# ==========================================================
+# 8️⃣ CATATAN RISET
+# ==========================================================
+notes: |
+  - Dataset ini digunakan untuk evaluasi multi-kelas halusinasi pada jawaban LLM.
+  - Fine-tuning dilakukan menggunakan LoRA (untuk efisiensi GPU).
+  - Cross-validation aktif untuk validasi generalisasi model.
+  - Hasil setiap model disimpan di folder timestamp unik di bawah /outputs/.
+  - Global summary antar model akan otomatis dibuat sebagai summary_all_models.xlsx.
